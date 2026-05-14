@@ -1,0 +1,11 @@
+{
+  "name": "mrt-map-generator",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "bun scripts/generate-mrt-svgs.mjs"
+  },
+  "devDependencies": {
+    "bun-types": "latest"
+  }
+}
