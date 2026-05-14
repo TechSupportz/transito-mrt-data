@@ -1,4 +1,4 @@
-# MRT Map Generator
+# MRT Map Converter
 
 Generate light and dark SVG variants from a Singapore MRT system map PDF.
 

@@ -1,5 +1,5 @@
 {
-  "name": "mrt-map-generator",
+  "name": "mrt-map-converter",
   "private": true,
   "type": "module",
   "scripts": {
