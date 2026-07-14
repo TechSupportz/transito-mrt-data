@@ -4,8 +4,10 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { basename, extname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import sharp from "sharp";
 
 const defaultOutputDir = "generated-mrt-map";
+const defaultWebpWidth = 3200;
 
 const palette = new Map(
   Object.entries({
@@ -33,6 +35,17 @@ const palette = new Map(
     "#201d1c": "white",
   }),
 );
+
+const colorMatchTolerance = 10;
+const primaryRouteStrokeColors = new Set([
+  "#0056b8",
+  "#00953b",
+  "#9d5918",
+  "#9e26b5",
+  "#e12219",
+  "#ff9f10",
+]);
+const routeCasingExtraWidth = 0.72;
 
 const pathOverrides = new Map(
   Object.entries({
@@ -198,6 +211,8 @@ const pathIndexOverrides = new Map(
   ],
 );
 
+const frameBorderPathPrefix = "M 404.710938 0 L 0 0 L 0 404.710938 L 404.710938 404.710938 Z";
+
 const pathGeometryOverrides = [
   {
     dPrefix: "M 0.0078125 41.15625 L 404.699219 41.15625 L 404.699219 0 L 0.0078125 0 Z",
@@ -206,9 +221,9 @@ const pathGeometryOverrides = [
 ];
 
 const pdfActionPanelBounds = {
-  minX: 331,
+  minX: 330,
   maxX: 386,
-  minY: 343,
+  minY: 342,
   maxY: 390,
 };
 
@@ -222,6 +237,7 @@ Options:
   --name <name>         Output basename. Defaults to the input basename.
   --light <file>        Light SVG filename. Defaults to "<name>_Light Mode.svg".
   --dark <file>         Dark SVG filename. Defaults to "<name>_Dark Mode.svg".
+  --webp-width <px>     WebP output width. Defaults to ${defaultWebpWidth}.
 
 PDF conversion requires Poppler's pdftocairo command.
 
@@ -255,6 +271,12 @@ function parseArgs(argv) {
     else if (arg === "--name") args.name = value;
     else if (arg === "--light") args.light = value;
     else if (arg === "--dark") args.dark = value;
+    else if (arg === "--webp-width") {
+      args.webpWidth = Number.parseInt(value, 10);
+      if (!Number.isInteger(args.webpWidth) || args.webpWidth <= 0) {
+        throw new Error("--webp-width must be a positive integer.");
+      }
+    }
     else throw new Error(`Unknown option: ${arg}`);
 
     i += 1;
@@ -285,9 +307,61 @@ async function convertPdfToSvg(input, output) {
   await access(output, constants.R_OK);
 }
 
+function edgeMaskSvg(width, height, color) {
+  return Buffer.from(`
+<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
+  <path fill="${color}" fill-rule="evenodd" d="M0 0h${width}v${height}H0z M1 1v${height - 2}h${width - 2}V1z"/>
+</svg>
+`);
+}
+
+async function convertSvgToWebp(svgPath, webpPath, width, background) {
+  const rendered = await sharp(await readFile(svgPath), { density: 600, limitInputPixels: false })
+    .resize({ width })
+    .flatten({ background })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  await sharp(rendered.data, { raw: rendered.info })
+    .composite([{ input: edgeMaskSvg(rendered.info.width, rendered.info.height, background), blend: "over" }])
+    .webp({ lossless: true })
+    .toFile(webpPath);
+}
+
 function replaceColorToken(token) {
-  const mapped = palette.get(colorKey(token));
-  return mapped ?? token;
+  const key = colorKey(token);
+  const mapped = palette.get(key);
+  if (mapped) return mapped;
+
+  const color = hexChannels(key);
+  if (!color) return token;
+
+  let nearest = null;
+  for (const [source, replacement] of palette) {
+    const candidate = hexChannels(source);
+    const distanceSquared = candidate.reduce(
+      (total, channel, index) => total + (channel - color[index]) ** 2,
+      0,
+    );
+
+    if (!nearest || distanceSquared < nearest.distanceSquared) {
+      nearest = { distanceSquared, replacement };
+    }
+  }
+
+  return nearest && nearest.distanceSquared <= colorMatchTolerance ** 2
+    ? nearest.replacement
+    : token;
+}
+
+function hexChannels(color) {
+  if (!/^#[0-9a-f]{6}$/i.test(color)) return null;
+
+  return [
+    Number.parseInt(color.slice(1, 3), 16),
+    Number.parseInt(color.slice(3, 5), 16),
+    Number.parseInt(color.slice(5, 7), 16),
+  ];
 }
 
 function colorKey(token) {
@@ -316,6 +390,104 @@ function replaceColors(svg) {
   return svg.replace(/#[0-9a-fA-F]{6}\b|rgb\([^)]+\)/g, replaceColorToken);
 }
 
+function isWhiteColor(color) {
+  const key = colorKey(color ?? "");
+  return key === "white" || key === "#fff" || key === "#ffffff";
+}
+
+function pathStrokeSignature(path) {
+  const d = path.match(/\bd="([^"]+)"/)?.[1];
+  if (!d) return null;
+
+  return `${d}|${path.match(/\btransform="([^"]+)"/)?.[1] ?? ""}`;
+}
+
+function setPathStroke(path, stroke) {
+  if (/\bstroke:[^;"']+/.test(path)) {
+    return path.replace(/\bstroke:[^;"']+/, `stroke:${stroke}`);
+  }
+
+  if (/\bstroke="[^"]+"/.test(path)) {
+    return path.replace(/\bstroke="[^"]+"/, `stroke="${stroke}"`);
+  }
+
+  return path.replace(/<path\b/, `<path stroke="${stroke}"`);
+}
+
+function setPathStrokeWidth(path, width) {
+  if (/\bstroke-width:[^;"']+/.test(path)) {
+    return path.replace(/\bstroke-width:[^;"']+/, `stroke-width:${width}`);
+  }
+
+  if (/\bstroke-width="[^"]+"/.test(path)) {
+    return path.replace(/\bstroke-width="[^"]+"/, `stroke-width="${width}"`);
+  }
+
+  return path.replace(/<path\b/, `<path stroke-width="${width}"`);
+}
+
+function addRouteCasings(svg) {
+  const paths = svg.match(/<path\b[\s\S]*?\/>/g) ?? [];
+  const existingWhiteStrokes = new Set(
+    paths
+      .filter((path) => isWhiteColor(path.match(/\bstroke="([^"]+)"/)?.[1]))
+      .map(pathStrokeSignature)
+      .filter(Boolean),
+  );
+
+  return svg.replace(/<path\b[\s\S]*?\/>/g, (path) => {
+    const stroke = path.match(/\bstroke="([^"]+)"/)?.[1];
+    const strokeWidth = Number.parseFloat(path.match(/\bstroke-width="([^"]+)"/)?.[1]);
+    const signature = pathStrokeSignature(path);
+    if (
+      !stroke ||
+      !primaryRouteStrokeColors.has(colorKey(stroke)) ||
+      !Number.isFinite(strokeWidth) ||
+      strokeWidth < 0.9 ||
+      !signature ||
+      existingWhiteStrokes.has(signature)
+    ) {
+      return path;
+    }
+
+    let casing = setPathStroke(path, "white");
+    casing = setPathStrokeWidth(casing, (strokeWidth + routeCasingExtraWidth).toFixed(3));
+    casing = casing.replace(/<path\b/, '<path data-mrt-route-casing="true"');
+    return `${casing}\n${path}`;
+  });
+}
+
+function removeExposedDarkModeArtifacts(svg) {
+  return svg.replace(/<path\b[\s\S]*?\/>/g, (path) => {
+    const stroke = path.match(/\bstroke="([^"]+)"/)?.[1];
+    const strokeWidth = Number.parseFloat(path.match(/\bstroke-width="([^"]+)"/)?.[1]);
+    const transform = path.match(/\btransform="matrix\(([^)]+)\)"/)?.[1];
+    const transformValues = transform
+      ? [...transform.matchAll(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)].map((match) =>
+          Number.parseFloat(match[0]),
+        )
+      : [];
+    const bounds = pathBounds(path);
+    const width = bounds ? bounds.maxX - bounds.minX : Number.POSITIVE_INFINITY;
+    const height = bounds ? bounds.maxY - bounds.minY : 0;
+    const originX = transformValues[4];
+    const originY = transformValues[5];
+    const isExposedPasirRisHairline =
+      isWhiteColor(stroke) &&
+      strokeWidth >= 0.2 &&
+      strokeWidth <= 0.35 &&
+      width <= 0.05 &&
+      height >= 3 &&
+      height <= 5 &&
+      originX >= 325 &&
+      originX <= 333 &&
+      originY >= 150 &&
+      originY <= 162;
+
+    return isExposedPasirRisHairline ? "" : path;
+  });
+}
+
 function setPathFill(path, fill) {
   if (/\bfill:[^;"']+/.test(path)) {
     return path.replace(/\bfill:[^;"']+/, `fill:${fill}`);
@@ -330,9 +502,64 @@ function setPathFill(path, fill) {
 
 function pathGeometryOverride(path) {
   const d = path.match(/\bd="([^"]+)"/)?.[1];
-  if (!d) return null;
+  const fill = path.match(/\bfill="([^"]+)"/)?.[1] ?? path.match(/\bfill:([^;" ]+)/)?.[1];
+  if (!d || !fill) return null;
 
-  return pathGeometryOverrides.find((override) => d.startsWith(override.dPrefix))?.fill ?? null;
+  const exactOverride = pathGeometryOverrides.find((override) => d.startsWith(override.dPrefix));
+  if (exactOverride) return exactOverride.fill;
+
+  const bounds = pathBounds(path);
+  if (isMapHeaderBounds(bounds)) return "#000";
+  if (!bounds) return null;
+
+  const channels = hexChannels(colorKey(fill));
+  const isNearWhite = channels?.every((channel) => channel >= 245);
+  const isDarkNeutral =
+    channels &&
+    Math.max(...channels) <= 65 &&
+    Math.max(...channels) - Math.min(...channels) <= 15;
+  const width = bounds.maxX - bounds.minX;
+  const height = bounds.maxY - bounds.minY;
+  const area = width * height;
+
+  const isSentosaBackdrop =
+    isNearWhite &&
+    bounds.minX >= 80 &&
+    bounds.maxX <= 300 &&
+    bounds.minY >= 280 &&
+    bounds.maxY <= 350 &&
+    width >= 40 &&
+    height >= 10 &&
+    height <= 30 &&
+    area >= 500 &&
+    area <= 2000;
+  if (isSentosaBackdrop) return "black";
+
+  const isLegendBadge =
+    isDarkNeutral &&
+    bounds.minX >= 10 &&
+    bounds.maxX <= 80 &&
+    bounds.minY >= 300 &&
+    bounds.maxY <= 350 &&
+    width >= 20 &&
+    width <= 40 &&
+    height >= 10 &&
+    height <= 20;
+  if (isLegendBadge) return "#121212";
+
+  const isUnderConstructionBadge =
+    isDarkNeutral &&
+    bounds.minX >= 280 &&
+    bounds.maxX <= 380 &&
+    bounds.minY >= 150 &&
+    bounds.maxY <= 280 &&
+    width >= 15 &&
+    width <= 30 &&
+    height >= 5 &&
+    height <= 12;
+  if (isUnderConstructionBadge) return "black";
+
+  return null;
 }
 
 function pathBounds(path) {
@@ -367,6 +594,20 @@ function isInsidePdfActionPanel(bounds) {
   );
 }
 
+function isMapHeaderBounds(bounds) {
+  if (!bounds) return false;
+
+  const width = bounds.maxX - bounds.minX;
+  const height = bounds.maxY - bounds.minY;
+  return (
+    width >= 350 &&
+    height / width >= 0.08 &&
+    height / width <= 0.14 &&
+    Math.abs(bounds.minX) <= 2 &&
+    Math.abs(bounds.minY) <= 2
+  );
+}
+
 function applyPathOverrides(svg) {
   let fillPathIndex = 0;
 
@@ -384,51 +625,94 @@ function applyPathOverrides(svg) {
   });
 }
 
-function removePdfActionPanelVectors(svg) {
+function removeFrameBorderVector(svg) {
   return svg.replace(/<path\b[\s\S]*?\/>/g, (path) => {
+    const d = path.match(/\bd="([^"]+)"/)?.[1];
+    if (!d) return path;
+
+    const isExactMatch = d.startsWith(frameBorderPathPrefix);
     const bounds = pathBounds(path);
-    if (!bounds || !isInsidePdfActionPanel(bounds)) return path;
+    const width = bounds ? bounds.maxX - bounds.minX : 0;
+    const height = bounds ? bounds.maxY - bounds.minY : 0;
+    const closedSubpathCount = d.match(/(?:^|\s)[Zz](?=\s|$)/g)?.length ?? 0;
+    const isFullPageBorder =
+      width >= 350 &&
+      height >= 350 &&
+      Math.abs(width - height) <= Math.max(width, height) * 0.02 &&
+      (/\bstroke="[^"]+"/.test(path) || closedSubpathCount >= 2);
+
+    if (!isExactMatch && !isFullPageBorder) return path;
+
     return "";
   });
 }
 
-function removePdfQrCodes(svg) {
-  const qrTransforms = [
-    "matrix(0.238683, 0, 0, 0.239269, 367.409923, 342.795167)",
-    "matrix(0.238683, 0, 0, 0.239269, 336.608912, 342.795167)",
-  ];
+function addSvgBackground(svg, fill) {
+  const escapedFill = fill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const backgroundPattern = new RegExp(
+    `<rect\\b[^>]*\\bwidth=["']100%["'][^>]*\\bheight=["']100%["'][^>]*\\bfill=["']${escapedFill}["']`,
+    "i",
+  );
 
+  if (backgroundPattern.test(svg)) return svg;
+
+  return svg.replace(/(<svg\b[^>]*>)/, `$1\n  <rect width="100%" height="100%" fill="${fill}"/>`);
+}
+
+function removePdfActionPanelVectors(svg) {
+  let cleaned = svg.replace(/<path\b[\s\S]*?\/>/g, (path) => {
+    const bounds = pathBounds(path);
+    if (!bounds || !isInsidePdfActionPanel(bounds)) return path;
+    return "";
+  });
+
+  cleaned = cleaned.replace(/<use\b[^>]*\/>/g, (use) => {
+    const x = Number.parseFloat(use.match(/\bx="([^"]+)"/)?.[1]);
+    const y = Number.parseFloat(use.match(/\by="([^"]+)"/)?.[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return use;
+
+    const point = { minX: x, maxX: x, minY: y, maxY: y };
+    return isInsidePdfActionPanel(point) ? "" : use;
+  });
+
+  return cleaned;
+}
+
+function removePdfQrCodes(svg) {
   let cleaned = svg;
   const maskIds = new Set();
   const imageIds = new Set();
 
-  for (const transform of qrTransforms) {
-    const escapedTransform = transform.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const removeQrGroup = (match, maskId, use) => {
+    const imageId = use.match(/\bxlink:href="#(source-\d+)"/)?.[1];
+    const transform = use.match(/\btransform="([^"]+)"/)?.[1];
+    const numbers = transform
+      ? [...transform.matchAll(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)].map((number) => Number.parseFloat(number[0]))
+      : [];
+    const origin = numbers.length === 6 ? { x: numbers[4], y: numbers[5] } : null;
+    const isInActionPanel = origin && isInsidePdfActionPanel({
+      minX: origin.x,
+      maxX: origin.x,
+      minY: origin.y + 2,
+      maxY: origin.y + 2,
+    });
 
-    cleaned = cleaned.replace(
-      new RegExp(
-        `\\n?<g\\s+clip-path="url\\(#clip-\\d+\\)">\\s*<g\\s+mask="url\\(#(mask-\\d+)\\)">\\s*<use\\s+xlink:href="#(source-\\d+)"\\s+transform="${escapedTransform}"\\s*/>\\s*</g>\\s*</g>`,
-        "g",
-      ),
-      (_match, maskId, imageId) => {
-        maskIds.add(maskId);
-        imageIds.add(imageId);
-        return "";
-      },
-    );
+    if (!imageId || !isInActionPanel) return match;
 
-    cleaned = cleaned.replace(
-      new RegExp(
-        `\\n?<g\\s+mask="url\\(#(mask-\\d+)\\)">\\s*<use\\s+xlink:href="#(source-\\d+)"\\s+transform="${escapedTransform}"\\s*/>\\s*</g>`,
-        "g",
-      ),
-      (_match, maskId, imageId) => {
-        maskIds.add(maskId);
-        imageIds.add(imageId);
-        return "";
-      },
-    );
-  }
+    maskIds.add(maskId);
+    imageIds.add(imageId);
+    return "";
+  };
+
+  cleaned = cleaned.replace(
+    /\n?<g\s+clip-path="url\(#clip-\d+\)">\s*<g\s+mask="url\(#(mask-\d+)\)">\s*(<use\b[^>]*\/>)[\s]*<\/g>\s*<\/g>/g,
+    removeQrGroup,
+  );
+
+  cleaned = cleaned.replace(
+    /\n?<g\s+mask="url\(#(mask-\d+)\)">\s*(<use\b[^>]*\/>)[\s]*<\/g>/g,
+    removeQrGroup,
+  );
 
   for (const maskId of maskIds) {
     const maskPattern = new RegExp(`\\n?<mask\\s+id="${maskId}">[\\s\\S]*?</mask>`, "g");
@@ -449,18 +733,15 @@ function removePdfQrCodes(svg) {
 
 function darkenSvg(svg) {
   let dark = replaceColors(applyPathOverrides(svg));
+  dark = addRouteCasings(dark);
+  dark = removeExposedDarkModeArtifacts(dark);
 
   dark = dark.replace(/<svg\b([^>]*)>/, (match, attrs) => {
     if (/\sfill=/.test(attrs)) return match;
     return `<svg${attrs} fill="none">`;
   });
 
-  if (!/<rect\b[^>]*\bwidth=["']100%["'][^>]*\bheight=["']100%["'][^>]*\bfill=["']black["']/i.test(dark)) {
-    dark = dark.replace(
-      /(<svg\b[^>]*>)/,
-      '$1\n  <rect width="100%" height="100%" fill="black"/>',
-    );
-  }
+  dark = addSvgBackground(dark, "black");
 
   return dark;
 }
@@ -484,8 +765,13 @@ async function main() {
   const name = args.name ?? basename(input, inputExt);
   const lightPath = resolve(outDir, args.light ?? `${name}_Light Mode.svg`);
   const darkPath = resolve(outDir, args.dark ?? `${name}_Dark Mode.svg`);
+  const webpDir = resolve(outDir, "webp");
+  const webpWidth = args.webpWidth ?? defaultWebpWidth;
+  const lightWebpPath = resolve(webpDir, `${basename(lightPath, extname(lightPath))}.webp`);
+  const darkWebpPath = resolve(webpDir, `${basename(darkPath, extname(darkPath))}.webp`);
 
   await mkdir(outDir, { recursive: true });
+  await mkdir(webpDir, { recursive: true });
 
   if (inputExt === ".pdf") {
     await convertPdfToSvg(input, lightPath);
@@ -494,6 +780,8 @@ async function main() {
   }
 
   let lightSvg = await readFile(lightPath, "utf8");
+  lightSvg = removeFrameBorderVector(lightSvg);
+
   if (inputExt === ".pdf") {
     lightSvg = removePdfQrCodes(lightSvg);
   }
@@ -505,8 +793,12 @@ async function main() {
     darkSvg = removePdfActionPanelVectors(darkSvg);
   }
 
+  lightSvg = addSvgBackground(lightSvg, "white");
+
   await writeFile(lightPath, lightSvg);
   await writeFile(darkPath, darkSvg);
+  await convertSvgToWebp(lightPath, lightWebpPath, webpWidth, "white");
+  await convertSvgToWebp(darkPath, darkWebpPath, webpWidth, "black");
 
   if (/<image\b/i.test(lightSvg)) {
     console.warn(
@@ -516,10 +808,24 @@ async function main() {
 
   console.log(`Light SVG: ${lightPath}`);
   console.log(`Dark SVG:  ${darkPath}`);
+  console.log(`Light WebP: ${lightWebpPath}`);
+  console.log(`Dark WebP:  ${darkWebpPath}`);
   if (inputExt === ".pdf") console.log("PDF converter: pdftocairo");
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+}
+
+export {
+  addRouteCasings,
+  darkenSvg,
+  removeExposedDarkModeArtifacts,
+  removeFrameBorderVector,
+  removePdfActionPanelVectors,
+  removePdfQrCodes,
+  replaceColors,
+};

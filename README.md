@@ -18,6 +18,9 @@ brew install poppler
 
 The script uses Poppler's `pdftocairo` command.
 
+The script also renders WebP files from the generated SVGs using Sharp, which
+is installed with the project dependencies.
+
 ## Usage
 
 ```sh
@@ -28,6 +31,8 @@ This writes:
 
 - `generated-mrt-map/map_Light Mode.svg`
 - `generated-mrt-map/map_Dark Mode.svg`
+- `generated-mrt-map/webp/map_Light Mode.webp`
+- `generated-mrt-map/webp/map_Dark Mode.webp`
 
 The script requires an input PDF or SVG path. By default, it uses the input filename as the output basename and writes into `generated-mrt-map`.
 
@@ -43,6 +48,12 @@ You can also regenerate dark mode from an existing light SVG:
 
 ```sh
 bun run generate -- "SM_TEL4_Light Mode.svg" --name SM_TEL4
+```
+
+WebP outputs are 3200px wide by default. To use a different width:
+
+```sh
+bun run generate -- "path/to/map.pdf" --webp-width 2400
 ```
 
 ## Notes
