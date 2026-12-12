@@ -1,12 +1,35 @@
 name: Rail candidate
 on:
+  # Twice a week: often enough for timetable changes, and under GitHub's 7-day cache expiry, so
+  # the record of the last inputs survives between runs.
   schedule:
-    - cron: '20 20 * * *'
+    - cron: '20 20 * * 1,4'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  # Asks LTA what the current inputs are, without downloading them, and skips the build when
+  # they match the last build's.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sources: ${{ steps.sources.outputs.sources }}
+      seen: ${{ steps.seen.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: sources
+        env:
+          LTA_API_KEY: ${{ secrets.LTA_API_KEY }}
+        run: python3 scripts/candidate.py --fingerprint
+      # A full restore, not a lookup, so each check keeps the entry from expiring.
+      - id: seen
+        uses: actions/cache/restore@v4
+        with:
+          path: .rail-sources
+          key: rail-sources-${{ steps.sources.outputs.sources }}
   generate:
+    needs: check
+    if: needs.check.outputs.seen != 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,14 +41,26 @@ jobs:
         run: |
           python3 scripts/candidate.py
           cat candidate/summary.txt >> "$GITHUB_STEP_SUMMARY"
-      - id: previous
-        uses: actions/cache@v4
-        with:
-          path: candidate/summary.txt
-          key: rail-${{ steps.build.outputs.hash }}
+      # Compared with what the app downloads today, so a rebuild that changes nothing (a
+      # re-exported timetable, say) asks for no review. The build is byte-for-byte reproducible.
+      - id: live
+        env:
+          BUCKET: ${{ vars.FIREBASE_BUCKET }}
+        run: |
+          live=$(curl -sf "https://firebasestorage.googleapis.com/v0/b/$BUCKET/o/mrt-map%2Fv1.json.gz?alt=media" | sha256sum | cut -d' ' -f1)
+          echo "hash=$live" >> "$GITHUB_OUTPUT"
+          [ "$live" = "${{ steps.build.outputs.hash }}" ] && echo "Matches the published data; nothing to review." >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
-        if: steps.previous.outputs.cache-hit != 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.live.outputs.hash != steps.build.outputs.hash || github.event_name == 'workflow_dispatch'
         with:
           name: rail-candidate
           path: candidate/
           if-no-files-found: error
+      # Records the inputs this build used, for the next check.
+      - run: echo "${{ steps.build.outputs.sources }}" > .rail-sources
+      - uses: actions/cache/save@v4
+        # A manual run of inputs already seen finds the entry there.
+        continue-on-error: true
+        with:
+          path: .rail-sources
+          key: rail-sources-${{ steps.build.outputs.sources }}

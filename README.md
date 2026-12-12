@@ -84,8 +84,10 @@ stop pairs against regular service before changing them. For extraction
 corrections, add a positions object keyed by code with [x,y] centre
 coordinates on the PDF normalised to 405.468 units high.
 
-The daily Rail candidate workflow needs the LTA_API_KEY Actions secret.
-It uploads changed candidates for review. Manual runs always upload.
+The Rail candidate workflow needs the LTA_API_KEY Actions secret. Twice a
+week it checks whether LTA's PDF or train GTFS changed, without downloading
+them, and builds only when one did. It uploads a candidate for review only
+when it differs from the published data. Manual runs always build and upload.
 Use the Publish reviewed rail data workflow on main with the reviewed run
 ID and SHA-256. Configure the rail-production environment with FIREBASE_BUCKET
 (bucket name), WIF_PROVIDER and RAIL_PUBLISHER. Restrict workload identity

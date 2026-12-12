@@ -24,6 +24,47 @@ def fetch(url, headers=None):
         return r.read()
 
 
+def sources():
+    """The current map PDF and train GTFS download URLs."""
+    page = fetch(
+        LTA + "/content/ltagov/en/getting_around/public_transport/rail_network.html"
+    ).decode()
+    url = re.search(r'href="(/content/dam/[^"]+/SM_EN_[^"]+\.pdf)"', page).group(1)
+    meta = json.loads(
+        fetch(
+            FEED,
+            {"AccountKey": os.environ["LTA_API_KEY"], "accept": "application/json"},
+        )
+    )
+    link = meta["value"][0]["link"]
+    if not link.startswith("https://"):
+        raise ValueError("Invalid download URL")
+    return LTA + url, link
+
+
+def identity(url):
+    """What identifies a download without fetching it: its validators, from a one-byte request."""
+    request = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    with urllib.request.urlopen(request, timeout=60) as r:
+        headers = {k.lower(): v for k, v in r.headers.items()}
+    return " ".join(
+        headers.get(k, "") for k in ("etag", "last-modified", "content-range")
+    )
+
+
+def fingerprint(pdf_url, feed_url):
+    """Changes when either input does. The PDF's name carries its version; the GTFS link is
+    signed per request, so only its validators count."""
+    parts = [pdf_url, identity(pdf_url), identity(feed_url)]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def output(name, value):
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            print(f"{name}={value}", file=f)
+
+
 def preview(data):
     yield '<svg xmlns="http://www.w3.org/2000/svg" width="2025" height="1330" viewBox="0 65 405 266">'
     yield '<rect width="405" height="331" fill="white"/>'
@@ -69,33 +110,19 @@ def build(pdf, feed, out):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--fingerprint"]:
+        # A cheap check before any download, so unchanged inputs skip the build.
+        value = fingerprint(*sources())
+        print(value)
+        output("sources", value)
+        sys.exit()
     with tempfile.TemporaryDirectory() as tmp:
         if len(sys.argv) == 3:
             pdf, feed = map(Path, sys.argv[1:])
         else:
-            page = fetch(
-                LTA
-                + "/content/ltagov/en/getting_around/public_transport/rail_network.html"
-            ).decode()
-            url = re.search(
-                r'href="(/content/dam/[^"]+/SM_EN_[^"]+\.pdf)"', page
-            ).group(1)
+            pdf_url, feed_url = sources()
             pdf, feed = Path(tmp) / "map.pdf", Path(tmp) / "train.zip"
-            pdf.write_bytes(fetch(LTA + url))
-            meta = json.loads(
-                fetch(
-                    FEED,
-                    {
-                        "AccountKey": os.environ["LTA_API_KEY"],
-                        "accept": "application/json",
-                    },
-                )
-            )
-            link = meta["value"][0]["link"]
-            if not link.startswith("https://"):
-                raise ValueError("Invalid download URL")
-            feed.write_bytes(fetch(link))
-        digest = build(pdf, feed, Path("candidate"))
-        if "GITHUB_OUTPUT" in os.environ:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print(f"hash={digest}", file=output)
+            pdf.write_bytes(fetch(pdf_url))
+            feed.write_bytes(fetch(feed_url))
+            output("sources", fingerprint(pdf_url, feed_url))
+        output("hash", build(pdf, feed, Path("candidate")))
