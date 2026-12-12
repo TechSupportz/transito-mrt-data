@@ -1,0 +1,40 @@
+name: Publish reviewed rail data
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Reviewed Rail candidate workflow run ID
+        required: true
+      digest:
+        description: Reviewed SHA-256 from the summary
+        required: true
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: rail-production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rail-candidate
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+          path: candidate
+      - env:
+          EXPECTED: ${{ inputs.digest }}
+        run: |
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          echo "$EXPECTED  candidate/v1.json.gz" | sha256sum --check -
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.RAIL_PUBLISHER }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - env:
+          BUCKET: ${{ vars.FIREBASE_BUCKET }}
+        run: gcloud storage cp --content-type=application/gzip candidate/v1.json.gz "gs://$BUCKET/mrt-map/v1.json.gz"

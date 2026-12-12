@@ -5,3 +5,5 @@ node_modules/
 *.svg
 
 generated-mrt-map/
+__pycache__/
+candidate/
