@@ -2,7 +2,7 @@
   "lockfileVersion": 1,
   "workspaces": {
     "": {
-      "name": "mrt-map-converter",
+      "name": "transito-mrt-data",
       "devDependencies": {
         "bun-types": "latest",
         "sharp": "^0.34.5",

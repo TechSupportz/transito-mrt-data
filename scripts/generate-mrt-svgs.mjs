@@ -47,6 +47,9 @@ const primaryRouteStrokeColors = new Set([
 ]);
 const routeCasingExtraWidth = 0.72;
 
+// LEGACY: keyed to path IDs/indices of earlier LTA PDFs. Revised PDFs shift coordinates, IDs,
+// transforms and RGB percentages, so do not extend this map for new revisions; use semantic or
+// geometric matching and colorMatchTolerance instead.
 const pathOverrides = new Map(
   Object.entries({
     path24: "black",
@@ -129,6 +132,7 @@ const pathOverrides = new Map(
   }),
 );
 
+// LEGACY: see pathOverrides above.
 const pathIndexOverrides = new Map(
   [
     [1, "black"],
@@ -813,6 +817,7 @@ async function main() {
   if (inputExt === ".pdf") console.log("PDF converter: pdftocairo");
 }
 
+// Guarded so `bun test` can import the exported passes without running the CLI.
 if (import.meta.main) {
   main().catch((error) => {
     console.error(error.message);

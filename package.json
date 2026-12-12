@@ -1,5 +1,5 @@
 {
-  "name": "mrt-map-converter",
+  "name": "transito-mrt-data",
   "private": true,
   "type": "module",
   "scripts": {
